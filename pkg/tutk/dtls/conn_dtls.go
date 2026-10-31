@@ -84,7 +84,7 @@ type DTLSConn struct {
 	mu      sync.RWMutex
 	stateMu sync.Mutex
 	ackMu   sync.Mutex   // orders ACK build and send across worker, ticker and control path
-	writeMu sync.Mutex   // client and server DTLS channels share c.seq; keep wire order
+	writeMu sync.Mutex   // client, server and RDT DTLS channels share c.seq; keep wire order
 	addrMu  sync.RWMutex // reader updates addr.Port while writers send
 
 	// ioctlSem admits one rawCmd consumer at a time. Responses are matched
@@ -106,6 +106,13 @@ type DTLSConn struct {
 	clientBuf  chan []byte
 	serverBuf  chan []byte
 	rawCmd     chan []byte
+	// RDT uses a separate secure channel and must not consume AV channel 0.
+	rdtMu       sync.Mutex
+	rdtConn     *dtls.Conn
+	rdtBuf      chan []byte
+	rdtCancel   context.CancelFunc
+	rdtReceived atomic.Uint64
+	rdtUsed     bool // One RDT operation per authenticated SID; guarded by rdtMu.
 
 	// Identity
 	uid     string
@@ -430,8 +437,7 @@ func (c *DTLSConn) remoteAddr() *net.UDPAddr {
 	if c.addr == nil {
 		return nil
 	}
-	addr := *c.addr
-	return &addr
+	return &net.UDPAddr{IP: append(net.IP(nil), c.addr.IP...), Port: c.addr.Port, Zone: c.addr.Zone}
 }
 
 func (c *DTLSConn) setRemotePort(port int) {
@@ -629,6 +635,7 @@ func (c *DTLSConn) Close() error {
 
 func (c *DTLSConn) close() error {
 	c.cancel()
+	c.closeRDTHandshake()
 
 	// A closed local socket leaves the camera session open until it times out.
 	if c.isCC51 && len(c.sid) == 8 {
@@ -688,9 +695,10 @@ func (c *DTLSConn) discovery() error {
 	deadline := time.Now().Add(5 * time.Second)
 
 	for time.Now().Before(deadline) {
-		c.conn.WriteToUDP(pktIOTC, c.addr)
-		c.conn.WriteToUDP(pktCC51, c.addr)
-		if c.addr.Port != portCC51 {
+		remote := c.remoteAddr()
+		c.conn.WriteToUDP(pktIOTC, remote)
+		c.conn.WriteToUDP(pktCC51, remote)
+		if remote.Port != portCC51 {
 			c.conn.WriteToUDP(pktCC51, addrCC51)
 		}
 
@@ -908,12 +916,7 @@ func (c *DTLSConn) reader() {
 				if n >= headerSizeCC51+authSizeCC51 {
 					ch := byte(binary.LittleEndian.Uint16(buf[12:]) >> 8)
 					dtlsData := buf[headerSizeCC51 : n-authSizeCC51]
-					switch ch {
-					case iotcChannelMain:
-						c.queue(c.clientBuf, dtlsData)
-					case iotcChannelBack:
-						c.queue(c.serverBuf, dtlsData)
-					}
+					c.routeDTLSRecord(ch, dtlsData)
 				}
 			}
 			continue
@@ -933,12 +936,7 @@ func (c *DTLSConn) reader() {
 		case cmdDataRX:
 			if len(data) > 28 {
 				ch := data[14]
-				switch ch {
-				case iotcChannelMain:
-					c.queue(c.clientBuf, data[28:])
-				case iotcChannelBack:
-					c.queue(c.serverBuf, data[28:])
-				}
+				c.routeDTLSRecord(ch, data[28:])
 			}
 		}
 	}

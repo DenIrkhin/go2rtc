@@ -1,6 +1,8 @@
 package wyze
 
 import (
+	"errors"
+	"io"
 	"net"
 	"time"
 
@@ -41,3 +43,12 @@ type transport interface {
 	SetDeadline(t time.Time) error
 	Close() error
 }
+
+// rdtTransport is a transport that can read files from the camera's
+// microSD card over the RDT channel. Only the DTLS transport has it.
+type rdtTransport interface {
+	DownloadRDTFile(psk []byte, path string, output io.Writer, max uint32) (uint32, error)
+	ProbeRDTHandshake(psk []byte) error
+}
+
+var errRDTUnsupported = errors.New("wyze: transport has no RDT channel")
